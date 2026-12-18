@@ -38,7 +38,7 @@ use crate::tools::time;
 use crate::transport::{
     ConfiguredCertificateChecks, ConfiguredLoginParam, ConfiguredServerLoginParam,
     ConnectionCandidate, delete_transport_row, purge_transport_caches, send_sync_transports,
-    transport_addrs, update_configured_addr,
+    transport_addrs, update_configured_addr, update_transport_configs,
 };
 use crate::{EventType, autorelay, stock_str};
 
@@ -295,9 +295,11 @@ impl Context {
                 let transport_id = delete_transport_row(transaction, addr, remove_timestamp)?
                     .context("Transport disappeared")?;
                 update_configured_addr(transaction)?;
+                update_transport_configs(transaction)?;
                 Ok(transport_id)
             })
             .await?;
+        crate::transport::uncache_transport_configs(self).await;
         send_sync_transports(self).await?;
         purge_transport_caches(self, removed_transport_id).await;
         // Restarting all IO also stops the removed transport's IMAP loop.

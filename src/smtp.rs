@@ -12,6 +12,7 @@ use async_smtp::{EmailAddress, SmtpTransport};
 use rusqlite::OptionalExtension as _;
 use tokio::task;
 
+use crate::config::Config;
 use crate::contact::{Contact, ContactId};
 use crate::context::Context;
 use crate::events::EventType;
@@ -58,16 +59,18 @@ pub(crate) struct Smtp {
 
 /// Returns transports with their IDs in the order in which they should be tried.
 async fn sorted_transports(context: &Context) -> Result<Vec<(u32, ConfiguredLoginParam)>> {
+    let current = context.get_config(Config::CurrentTransport).await?;
     context
         .sql
         .query_map_vec(
             "SELECT transports.id, configured_param FROM transports
              LEFT JOIN smtp_success ON smtp_success.transport_id=transports.id
              LEFT JOIN smtp_failure ON smtp_failure.transport_id=transports.id
-             ORDER BY IFNULL(smtp_success.id, 0) DESC,
+             ORDER BY IFNULL(transports.addr = ? AND smtp_failure.id IS NULL, 0) DESC,
+                      IFNULL(smtp_success.id, 0) DESC,
                       IFNULL(smtp_failure.id, 0) ASC,
                       transports.id ASC",
-            (),
+            (current,),
             |row| {
                 let id: u32 = row.get(0)?;
                 let json: String = row.get(1)?;
@@ -79,7 +82,7 @@ async fn sorted_transports(context: &Context) -> Result<Vec<(u32, ConfiguredLogi
 }
 
 /// Records successful use of SMTP transport so it is tried first next time we connect to SMTP.
-async fn record_success(context: &Context, transport_id: u32) -> Result<()> {
+async fn record_success(context: &Context, transport_id: u32, from_addr: &str) -> Result<()> {
     // INSERT OR REPLACE essentially replaces rowid of the row
     // if the row exists already, so it becomes the highest rowid in the table.
     context
@@ -96,6 +99,60 @@ async fn record_success(context: &Context, transport_id: u32) -> Result<()> {
             Ok(())
         })
         .await?;
+    let old_current = context.get_config(Config::CurrentTransport).await?;
+    if old_current.as_deref() != Some(from_addr) {
+        context
+            .set_config_internal(Config::CurrentTransport, Some(from_addr))
+            .await?;
+        context.emit_event(EventType::TransportsModified);
+    }
+    Ok(())
+}
+
+/// Checks whether the preferred transport is available by connecting to SMTP
+/// and switches the current sending transport to it if it is.
+pub(crate) async fn check_preferred_transport(context: &Context) -> Result<()> {
+    let Some(preferred) = context.get_config(Config::PreferredTransport).await? else {
+        return Ok(());
+    };
+    if context.get_config(Config::CurrentTransport).await?.as_deref() == Some(preferred.as_str()) {
+        return Ok(());
+    }
+    let Some((transport_id, lp)) = ConfiguredLoginParam::load_all(context)
+        .await?
+        .into_iter()
+        .find(|(_, param)| param.addr == preferred)
+    else {
+        return Ok(());
+    };
+    let proxy_config = ProxyConfig::load(context).await?;
+    let strict_tls = lp.strict_tls(proxy_config.is_some())?;
+    info!(context, "Checking preferred transport {preferred}.");
+    let mut smtp = Smtp::new();
+    match smtp
+        .connect(
+            context,
+            &lp.smtp,
+            &lp.smtp_password,
+            &proxy_config,
+            &lp.addr,
+            transport_id,
+            strict_tls,
+        )
+        .await
+    {
+        Ok(()) => {
+            smtp.disconnect();
+            record_success(context, transport_id, &preferred).await?;
+            info!(context, "Switched to preferred transport {preferred}.");
+        }
+        Err(err) => {
+            warn!(
+                context,
+                "Preferred transport {preferred} is not available: {err:#}."
+            );
+        }
+    }
     Ok(())
 }
 
@@ -284,6 +341,7 @@ async fn smtp_send(
         return SendResult::Retry;
     };
     let transport_id = connection.transport_id;
+    let from_addr = connection.from.to_string();
 
     let send_result = connection
         .send(context, recipients, message.as_bytes())
@@ -392,7 +450,7 @@ async fn smtp_send(
             SendResult::Failure(err)
         }
         Ok(()) => {
-            record_success(context, transport_id)
+            record_success(context, transport_id, &from_addr)
                 .await
                 .with_context(|| {
                     format!("Failed to record successful use of transport {transport_id}")

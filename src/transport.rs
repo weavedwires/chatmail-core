@@ -502,11 +502,62 @@ pub(crate) async fn save_transport(
                 ),
             )? > 0;
             update_configured_addr(transaction)?;
+            update_transport_configs(transaction)?;
             Ok(modified)
         })
         .await?;
+    uncache_transport_configs(context).await;
 
     Ok(modified)
+}
+
+/// Keeps `preferred_transport` and `current_transport` pointing at existing transports.
+pub(crate) fn update_transport_configs(transaction: &rusqlite::Transaction) -> Result<()> {
+    let addrs: Vec<String> = transaction
+        .prepare("SELECT addr FROM transports ORDER BY id")?
+        .query_map((), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(first_addr) = addrs.first().cloned() else {
+        return Ok(());
+    };
+    let get = |key: &str| -> Result<Option<String>> {
+        Ok(transaction
+            .query_row(
+                "SELECT value FROM config WHERE keyname=?",
+                (key,),
+                |row| row.get(0),
+            )
+            .optional()?)
+    };
+    let preferred = get("preferred_transport")?.filter(|addr| addrs.contains(addr));
+    let current = get("current_transport")?.filter(|addr| addrs.contains(addr));
+    let preferred = preferred
+        .or_else(|| current.clone())
+        .unwrap_or(first_addr);
+    let current = current.unwrap_or_else(|| preferred.clone());
+    transaction.execute(
+        "INSERT OR REPLACE INTO config (keyname, value) VALUES ('preferred_transport', ?)",
+        (&preferred,),
+    )?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO config (keyname, value) VALUES ('current_transport', ?)",
+        (&current,),
+    )?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_transport_configs(context: &Context) -> Result<()> {
+    context
+        .sql
+        .transaction(|transaction| update_transport_configs(transaction))
+        .await?;
+    uncache_transport_configs(context).await;
+    Ok(())
+}
+
+pub(crate) async fn uncache_transport_configs(context: &Context) {
+    context.sql.uncache_raw_config("preferred_transport").await;
+    context.sql.uncache_raw_config("current_transport").await;
 }
 
 /// Sends a sync message to synchronize transports across devices
@@ -629,11 +680,13 @@ pub(crate) async fn sync_transports(
                 deleted_ids.extend(delete_transport_row(transaction, addr, *timestamp)?);
             }
             update_configured_addr(transaction)?;
+            update_transport_configs(transaction)?;
             modified |= !deleted_ids.is_empty();
 
             Ok(deleted_ids)
         })
         .await?;
+    uncache_transport_configs(context).await;
 
     for transport_id in &deleted_ids {
         purge_transport_caches(context, *transport_id).await;
@@ -709,8 +762,11 @@ pub async fn add_pseudo_transport(context: &Context, addr: &str) -> Result<()> {
             ),
         ).with_context(|| format!("Failed to insert pseudo transport for {addr:?}"))?;
         update_configured_addr(transaction)?;
+        update_transport_configs(transaction)?;
         Ok(())
-    }).await
+    }).await?;
+    uncache_transport_configs(context).await;
+    Ok(())
 }
 
 /// Update deprecated `configured_addr` config so it points to the first transport.

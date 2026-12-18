@@ -4,9 +4,9 @@ use std::env;
 use std::path::Path;
 use std::str::FromStr;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use base64::Engine as _;
-use deltachat_contact_tools::{addr_cmp, sanitize_single_line};
+use deltachat_contact_tools::{addr_cmp, addr_normalize, sanitize_single_line};
 use serde::{Deserialize, Serialize};
 use strum::{EnumProperty, IntoEnumIterator};
 use strum_macros::{AsRefStr, Display, EnumIter, EnumString};
@@ -15,7 +15,7 @@ use tokio::fs;
 use crate::blob::BlobObject;
 use crate::context::Context;
 use crate::events::EventType;
-use crate::log::LogExt;
+use crate::log::{LogExt, warn};
 use crate::mimefactory::RECOMMENDED_FILE_SIZE;
 use crate::sync::{self, Sync::*, SyncData};
 use crate::tools::get_abs_path;
@@ -360,6 +360,12 @@ pub enum Config {
     /// Whether automatic relay management successfully added the desired number of relays
     AutorelayFinished,
 
+    /// Address of the transport preferred by the user for sending.
+    PreferredTransport,
+
+    /// Address of the transport currently used for sending.
+    CurrentTransport,
+
     /// For tests only: space-separated relay hosts used for initial onboarding.
     /// If set, it will replace the internal default relay list.
     TestRelaySet,
@@ -678,6 +684,14 @@ impl Context {
             stats::pre_sending_config_change(self, old_value, new_value).await?;
         }
         self.set_config_internal(key, value).await?;
+        if key == Config::PreferredTransport {
+            let context = self.clone();
+            tokio::task::spawn(async move {
+                if let Err(err) = crate::smtp::check_preferred_transport(&context).await {
+                    warn!(context, "Failed to check preferred transport: {err:#}.");
+                }
+            });
+        }
         if key == Config::StatsSending {
             stats::maybe_send_stats(self).await?;
         }
@@ -744,6 +758,22 @@ impl Context {
                 self.sql
                     .set_raw_config(key.as_ref(), value.map(|s| s.to_lowercase()).as_deref())
                     .await?;
+            }
+            Config::PreferredTransport => {
+                let Some(value) = value else {
+                    bail!("Cannot unset preferred transport");
+                };
+                let addr = addr_normalize(value);
+                ensure!(
+                    self.sql
+                        .exists("SELECT COUNT(*) FROM transports WHERE addr=?", (&addr,))
+                        .await?,
+                    "Address does not belong to any transport."
+                );
+                self.sql
+                    .set_raw_config(key.as_ref(), Some(&addr))
+                    .await?;
+                self.emit_event(EventType::TransportsModified);
             }
             _ => {
                 self.sql.set_raw_config(key.as_ref(), value).await?;

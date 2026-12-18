@@ -532,6 +532,16 @@ impl Context {
             return;
         }
 
+        if let Err(err) = crate::transport::ensure_transport_configs(self).await {
+            warn!(self, "Failed to update transport configs: {err:#}.");
+        }
+        let context = self.clone();
+        tokio::task::spawn(async move {
+            if let Err(err) = crate::smtp::check_preferred_transport(&context).await {
+                warn!(context, "Failed to check preferred transport: {err:#}.");
+            }
+        });
+
         // The next line is mainly for iOS:
         // iOS starts a separate process for receiving notifications and if the user concurrently
         // starts the app, the UI process opens the database but waits with calling start_io()
